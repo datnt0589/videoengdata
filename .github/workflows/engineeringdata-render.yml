@@ -49,15 +49,16 @@ jobs:
           assert j.get('public_content_confirmed') is True, "Public content confirmation required"
           # Rebuild allowlisted engine configuration rather than accepting arbitrary options.
           voice = j.get('voice', 'auto:nam')
-          assert voice in ('auto:nam','auto:nu','Thiện Minh','Ngọc Huyền','Hải Đăng','Trúc Ly')
+          assert voice in ["auto:nam","auto:nu","Adam bựa","Trúc Ly","Thiện Minh","Mai Anh","Hải Đăng","Thùy Dung","Thiền Tâm Đức","Ngọc Huyền","Quang Sơn","Ngọc Trân","Minh Đức","Phạm Tuyên","Thái Sơn","Xuân Vĩnh","Thanh Bình","Ngọc Linh","Đoan Trang","Thục Đoan","Minh Triết","Mỹ Duyên","Quỳnh Anh","Đức Trí","Kim Thanh","Adam","Quốc Tuấn"]
+          narrator_voice = {'auto:nam':'Adam','auto:nu':'Thùy Dung'}.get(voice, voice)
           khung = {'9:16':'doc','16:9':'ngang','both':'ca_hai'}[ratio]
           b = dict(id=id, script=script, nhac='tat', nhac_vol=0, kenh='EngineeringData', ghichu='', khung=khung)
           if engine == 'whiteboard': b.update(voice=voice, phone='', cta=False, mau='it')
-          if engine == 'stickman': b.update(che='doi')
-          if engine == 'animation2d': b.update(voice='vieneu', intro=False, subs=True, music='tắt', hd=True, giong={})
-          if engine == 'anime': b.update(che='ke', giong_ke={'auto:nam':'Thiện Minh','auto:nu':'Ngọc Huyền'}.get(voice, voice))
+          if engine == 'stickman': b.update(che='doi', narrator_voice=narrator_voice)
+          if engine == 'animation2d': b.update(voice='vieneu', intro=False, subs=True, music='tắt', hd=True, giong={}, narrator_voice=narrator_voice)
+          if engine == 'anime': b.update(che='ke', giong_ke=narrator_voice)
           Path('job.json').write_text(json.dumps(b, ensure_ascii=False), encoding='utf-8')
-          Path('request.json').write_text(json.dumps({'engine':engine,'aspect_ratio':ratio}), encoding='utf-8')
+          Path('request.json').write_text(json.dumps({'engine':engine,'aspect_ratio':ratio,'narrator_voice':narrator_voice}), encoding='utf-8')
           with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('engine='+engine+'\n')
           PY
       - name: Checkout 2D engine
@@ -97,10 +98,32 @@ jobs:
           if [ "$ENGINE" = stickman ] || [ "$ENGINE" = anime ]; then
             ~/edvs-venv/bin/playwright install --with-deps chromium
           fi
+      - name: Configure selected narrator for 2D runtime
+        if: steps.job.outputs.engine == 'animation2d'
+        run: |
+          # Extend the runtime-only voice catalog without changing upstream.
+          python - <<'PY2'
+          import json
+          from pathlib import Path
+          f=Path("ph/phim3/nhan_vat.json")
+          d=json.loads(f.read_text(encoding="utf-8-sig"))
+          jpath=Path("job.json")
+          j=json.loads(jpath.read_text(encoding="utf-8"))
+          selected=j["narrator_voice"]
+          if not any(v["vieneu"]==selected for v in d["giong"]):
+              d["giong"].append({"vieneu":selected,"piper":"unused","cao_do":1.0,"toc_do":1.0})
+          narrator=next((n for n in d["nhan_vat"] if n.get("nguoi_ke")),d["nhan_vat"][0])
+          j["giong"][narrator["ten"]]=selected
+          f.write_text(json.dumps(d,ensure_ascii=False),encoding="utf-8")
+          jpath.write_text(json.dumps(j,ensure_ascii=False),encoding="utf-8")
+          PY2
       - name: Render original engine with Vietnamese voice
         env:
           ENGINE: ${{ steps.job.outputs.engine }}
-          SO_LUOT: "1"
+          SO_LUOT: "2"
+          WHISPER: small
+          EDVS_REQUIRE_WHISPER: "1"
+          HF_HUB_DISABLE_TELEMETRY: "1"
           PHIM3_HOME: ${{ github.workspace }}/ph_data
         run: |
           mkdir -p out
@@ -142,7 +165,7 @@ jobs:
               subprocess.run(['ffmpeg','-nostdin','-v','error','-y','-i',str(p),'-map','0:v:0','-map','0:a:0?','-vf',vf,'-c:v','libx264','-crf','22','-preset','fast','-pix_fmt','yuv420p','-c:a','aac','-b:a','160k','-movflags','+faststart',str(dest)],check=True)
               files.append({'filename':name,'aspect_ratio':ratio,'native_layout':abs(sw/sh-w/h)<0.03,'bytes':dest.stat().st_size})
           # Do not publish the engine info.json; it may contain the full script.
-          pathlib.Path('deliver/info.json').write_text(json.dumps({'ok':True,'engine':req['engine'],'files':files},ensure_ascii=False))
+          pathlib.Path('deliver/info.json').write_text(json.dumps({'ok':True,'engine':req['engine'],'files':files,'tts':'VieNeu-TTS v3 Turbo 3.8.7','narrator_voice':req['narrator_voice'],'whisper':{'model':'small','required':req['engine'] in ('stickman','anime'),'unchecked':bool(info.get('chua_kiem_giong',False))}},ensure_ascii=False))
           PY
       - uses: actions/upload-artifact@v4
         with:
