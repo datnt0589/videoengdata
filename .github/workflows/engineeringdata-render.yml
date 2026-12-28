@@ -54,7 +54,7 @@ jobs:
           khung = {'9:16':'doc','16:9':'ngang','both':'ca_hai'}[ratio]
           b = dict(id=id, script=script, nhac='tat', nhac_vol=0, kenh='EngineeringData', ghichu='', khung=khung)
           if engine == 'whiteboard': b.update(voice=voice, phone='', cta=False, mau='it')
-          if engine == 'stickman': b.update(che='doi', narrator_voice=narrator_voice)
+          if engine == 'stickman': b.update(che='doi', narrator_voice=narrator_voice, voice=voice)
           if engine == 'animation2d': b.update(voice='vieneu', intro=False, subs=True, music='tắt', hd=True, giong={}, narrator_voice=narrator_voice)
           if engine == 'anime': b.update(che='ke', giong_ke=narrator_voice)
           Path('job.json').write_text(json.dumps(b, ensure_ascii=False), encoding='utf-8')
@@ -120,10 +120,11 @@ jobs:
       - name: Render original engine with Vietnamese voice
         env:
           ENGINE: ${{ steps.job.outputs.engine }}
-          SO_LUOT: "2"
+          SO_LUOT: "3"
           WHISPER: small
           EDVS_REQUIRE_WHISPER: "1"
           HF_HUB_DISABLE_TELEMETRY: "1"
+          HF_HUB_DISABLE_XET: "1"
           PHIM3_HOME: ${{ github.workspace }}/ph_data
         run: |
           mkdir -p out
