@@ -63,6 +63,11 @@ def doc_giong(loi, work, voice_override=None):
             n = int(SR * max(.8, len(l['loi'].split()) / 4.4)); t = np.arange(n) / SR
             ra.append((np.sin(2*np.pi*170*t)*.12*np.abs(np.sin(t*13))).astype(np.float32))
         return ra, []
+    # Disable optional telemetry before model runtime initialization.
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    os.environ.setdefault("DO_NOT_TRACK", "1")
+    import onnxruntime as ort
+    ort.disable_telemetry_events()
     from vieneu import Vieneu
     from sea_g2p import Normalizer
     normalizer = Normalizer(lang='vi')
