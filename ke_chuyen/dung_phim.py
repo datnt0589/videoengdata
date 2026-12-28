@@ -31,17 +31,22 @@ def tron(s):
 _SO = {'một': '1', 'hai': '2', 'ba': '3', 'bốn': '4', 'năm': '5', 'sáu': '6', 'bảy': '7', 'tám': '8', 'chín': '9', 'mười': '10'}
 def so_chu(s): return ' '.join(_SO.get(w, w) for w in s.split())
 
-# Chỉ dùng giọng miền Bắc: giọng Nam/Trung đổi sang giọng Bắc cùng giới
-GIONG_BAC = ['Hải Đăng', 'Quốc Tuấn', 'Phạm Tuyên', 'Xuân Vĩnh', 'Thiện Minh', 'Thanh Bình', 'Minh Đức', 'Thiền Tâm Đức', 'Adam bựa',
-             'Đoan Trang', 'Ngọc Huyền', 'Trúc Ly', 'Ngọc Linh', 'Quỳnh Anh', 'Mai Anh']
-DOI_BAC = {'Quang Sơn': 'Phạm Tuyên', 'Thái Sơn': 'Thiện Minh', 'Minh Triết': 'Minh Đức', 'Đức Trí': 'Thanh Bình', 'Adam': 'Hải Đăng',
-           'Ngọc Trân': 'Trúc Ly', 'Thùy Dung': 'Mai Anh', 'Thục Đoan': 'Ngọc Linh', 'Mỹ Duyên': 'Quỳnh Anh', 'Kim Thanh': 'Đoan Trang'}
-def giong_bac(g):
-    g = (g or '').strip()
-    if g in GIONG_BAC: return g
-    for k, v in DOI_BAC.items():
-        if k.lower() == g.lower(): return v
-    return g if any(b.lower() in g.lower() for b in GIONG_BAC) else 'Thiện Minh'
+# VieNeu v3 Turbo: giữ chính xác preset Bắc, Trung, Nam; không ánh xạ vùng miền.
+def giong_turbo(tts, wanted):
+    def norm(x): return unicodedata.normalize('NFC', str(x).strip()).casefold()
+    choices = [(str(x[0]), str(x[1])) if isinstance(x, (list, tuple)) and len(x) >= 2 else (str(x), str(x)) for x in tts.list_preset_voices()]
+    wanted = str(wanted or '').strip()
+    if not wanted: wanted = 'Thùy Dung'
+    if wanted == 'auto:nu': wanted = 'Thùy Dung'
+    if wanted == 'auto:nam': wanted = 'Adam'
+    for label, name in choices:
+        if norm(wanted) in (norm(name), norm(label)): return name
+    resolve = getattr(tts, 'resolve_voice_name', None)
+    if resolve:
+        found = resolve(wanted)
+        if found: return found
+    # Không âm thầm thay giọng khi preset bị thiếu hoặc gõ sai.
+    raise ValueError('Preset VieNeu v3 Turbo không tồn tại: ' + wanted)
 
 def doc_giong(loi, work):
     """Đọc mỗi câu vài lượt, cho Whisper nghe lại, giữ lượt rõ chữ nhất."""
@@ -52,12 +57,11 @@ def doc_giong(loi, work):
             ra.append((np.sin(2 * np.pi * 170 * t) * .12 * np.abs(np.sin(t * 13))).astype(np.float32))
         return ra, []
     from vieneu import Vieneu
-    try: tts = Vieneu(precision='fp32')
-    except TypeError: tts = Vieneu()
-    ds = [str(x[1] if isinstance(x, (list, tuple)) else x) for x in tts.list_preset_voices()]
+    tts = Vieneu(mode='v3turbo', precision='fp32')
+    strict = os.environ.get('EDVS_REQUIRE_WHISPER') == '1'
     LUOT = int(os.environ.get('SO_LUOT', '3')); tep = []; giong_cua = []; cam = []
     for i, l in enumerate(loi):
-        chu = sach(l['loi'], rx, mp); gb = giong_bac(l['giong']); g = gb if gb in ds else next((d for d in ds if gb.lower() in d.lower()), next((d for d in ds if 'Thiện Minh' in d), ds[0])); f = []
+        chu = sach(l['loi'], rx, mp); g = giong_turbo(tts, l.get('giong')); f = []
         for k in range(LUOT):
             p = os.path.join(work, f'g{i:03d}_{k}.wav')
             try:
@@ -65,14 +69,18 @@ def doc_giong(loi, work):
                 if co_tieng(p): f.append(p)
                 else: log('  câu không ra tiếng, đọc lại', i, k)
             except Exception as e: log('  lỗi giọng', i, k, e)
-        if not f:                                                       # một câu hỏng không được làm hỏng cả phim
+        if not f:
+            if strict: raise RuntimeError('VieNeu không tạo được audio cho câu ' + str(i + 1))
+            # Không bỏ cả phim nếu caller cũ không yêu cầu chế độ nghiêm ngặt.
             p = os.path.join(work, f'g{i:03d}_im.wav'); n = int(SR * max(1, len(chu.split()) / 4)); wavfile.write(p, SR, np.zeros(n, np.int16)); cam.append(l['loi']); log('  BỎ QUA câu không đọc được:', l['loi'][:60]); f = [p]
         giong_cua.append(g); tep.append((chu, f)); log(f'  giọng {i + 1}/{len(loi)} {g}: {chu[:50]}')
     kt = []; m = None
     try:
         from faster_whisper import WhisperModel
         m = WhisperModel(os.environ.get('WHISPER', 'small'), device='cpu', compute_type='int8')
-    except Exception as e: log('Không có Whisper, lấy lượt đầu.', e)
+    except Exception as e:
+        if strict: raise RuntimeError('Không khởi động được Whisper local') from e
+        log('Không có Whisper, lấy lượt đầu.', e)
     for i, (chu, f) in enumerate(tep):
         tot, best = -1, f[0]; nghe = ''
         if m:
@@ -82,7 +90,9 @@ def doc_giong(loi, work):
                 try:
                     a = resample_poly(doc_wav(p), 160, 441).astype(np.float32)      # 44,1 kHz -> 16 kHz
                     s, _ = m.transcribe(np.concatenate([np.zeros(4800, np.float32), a, np.zeros(4800, np.float32)]), language='vi', beam_size=3); n = ' '.join(q.text for q in s).strip()
-                except Exception as e: log('Whisper lỗi, bỏ qua kiểm tra:', e); m = None; break
+                except Exception as e:
+                    if strict: raise RuntimeError('Whisper kiểm tra câu thất bại') from e
+                    log('Whisper lỗi, bỏ qua kiểm tra:', e); m = None; break
                 d = difflib.SequenceMatcher(None, so_chu(tron(chu)), so_chu(tron(n))).ratio()
                 if d > tot: tot, best, nghe = d, p, n
                 if d > .985: break
@@ -94,7 +104,7 @@ def doc_giong(loi, work):
                         else: break
                     except Exception: break
         if m: log(f'  nghe lại {i + 1}: {tot:.2f} | {nghe}')
-        kt.append({'cau': loi[i]['loi'], 'nghe': nghe, 'diem': 0 if loi[i]['loi'] in cam else round(tot, 2) if tot >= 0 else 1, 'mat_tieng': loi[i]['loi'] in cam, 'chua_kiem': tot < 0 and loi[i]['loi'] not in cam}); ra.append(doc_wav(best))
+        kt.append({'cau': loi[i]['loi'], 'giong': giong_cua[i], 'tts_mode': 'v3turbo', 'whisper_model': os.environ.get('WHISPER', 'small'), 'nghe': nghe, 'diem': 0 if loi[i]['loi'] in cam or tot < 0 else round(tot, 2), 'mat_tieng': loi[i]['loi'] in cam, 'chua_kiem': tot < 0 and loi[i]['loi'] not in cam}); ra.append(doc_wav(best))
     return ra, kt
 
 def co_tieng(p):
@@ -207,6 +217,9 @@ def dung(job, out):
         pg.evaluate('o=>KC.dat(o)', {k: job[k] for k in ('kenh', 'ghichu', 'che') if job.get(k) is not None})
         kb = pg.evaluate('s=>{window.kb=KC.parse(s);return {ten:kb.ten,nhac:kb.nhac,bao:kb.bao,loi:KC.loiCua(kb)}}', job['script'])
         if not kb['loi']: raise RuntimeError('Kịch bản chưa có câu nào để đọc. Hãy xem lại kịch bản mẫu.')
+        if job.get('narrator_voice'):
+            for line in kb['loi']:
+                if line.get('loai') == 'ke': line['giong'] = job['narrator_voice']
         log(f"Phim: {kb['ten']} – {len(kb['loi'])} câu"); giong, kt = doc_giong(kb['loi'], work); log(f'Giọng xong sau {time.time() - t0:.0f}s')
         tl = pg.evaluate("([d,nh])=>{window.tl=KC.build(kb,d,nh);return {T:tl.T,phan:tl.phan||[],noi:tl.noi,am:tl.am,canh:tl.canh.map(c=>({t0:c.t0,t1:c.t1,amb:c.amb})),shots:tl.shots.map(s=>({t0:s.t0,t1:s.t1,co:s.co}))}}", [[round(len(x) / SR, 3) for x in giong], [nhip_cau(x) for x in giong]])
         nhac = job.get('nhac') or kb['nhac']; tieng_f, env = tron_tieng(tl, giong, nhac, float(job.get('nhac_vol', 50)), work)
