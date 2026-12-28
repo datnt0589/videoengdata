@@ -31,80 +31,89 @@ def tron(s):
 _SO = {'một': '1', 'hai': '2', 'ba': '3', 'bốn': '4', 'năm': '5', 'sáu': '6', 'bảy': '7', 'tám': '8', 'chín': '9', 'mười': '10'}
 def so_chu(s): return ' '.join(_SO.get(w, w) for w in s.split())
 
-# VieNeu v3 Turbo: giữ chính xác preset Bắc, Trung, Nam; không ánh xạ vùng miền.
-def giong_turbo(tts, wanted):
-    def norm(x): return unicodedata.normalize('NFC', str(x).strip()).casefold()
-    choices = [(str(x[0]), str(x[1])) if isinstance(x, (list, tuple)) and len(x) >= 2 else (str(x), str(x)) for x in tts.list_preset_voices()]
-    wanted = str(wanted or '').strip()
-    if not wanted: wanted = 'Thùy Dung'
-    if wanted == 'auto:nu': wanted = 'Thùy Dung'
-    if wanted == 'auto:nam': wanted = 'Adam'
-    for label, name in choices:
-        if norm(wanted) in (norm(name), norm(label)): return name
-    resolve = getattr(tts, 'resolve_voice_name', None)
-    if resolve:
-        found = resolve(wanted)
-        if found: return found
-    # Không âm thầm thay giọng khi preset bị thiếu hoặc gõ sai.
-    raise ValueError('Preset VieNeu v3 Turbo không tồn tại: ' + wanted)
+# VieNeu v3 Turbo: preserve the selected preset and dialect; never remap to Northern.
+def chon_giong(ten, ds):
+    key = unicodedata.normalize('NFC', (ten or '').strip()).casefold()
+    for v in ds:
+        if unicodedata.normalize('NFC', v).casefold() == key:
+            return v
+    raise RuntimeError('Giọng không có trong VieNeu v3 Turbo: ' + str(ten))
 
-def doc_giong(loi, work):
-    """Đọc mỗi câu vài lượt, cho Whisper nghe lại, giữ lượt rõ chữ nhất."""
-    rx, mp = phat_am(); ra = []
+def qa_chu(s, normalizer):
+    # Match numeric verbalization (e.g. 245 vs hai trăm bốn mươi lăm).
+    s = re.sub(r'(?<=\d)\.(?=\d{1,2}(?!\d))', ',', s)
+    s = normalizer.normalize(s.lower())
+    s = re.sub(r'</?[^>]+>', ' ', s)
+    return tron(s)
+
+def qa_so(chu, nghe, normalizer):
+    # In finance, the overall text score must not hide an incorrect number.
+    wanted = re.findall(r'(?<!\w)\d+(?:[.,]\d+)*(?!\w)', chu)
+    spoken = ' ' + qa_chu(nghe, normalizer) + ' '
+    missing = [v for v in wanted if ' ' + qa_chu(v, normalizer) + ' ' not in spoken]
+    return missing
+
+def doc_giong(loi, work, voice_override=None):
+    """Local VieNeu v3 Turbo, per-sentence Whisper QC; gate publication in strict mode."""
+    rx, mp = phat_am(); ra = []; kt = []
+    strict = os.environ.get('EDVS_REQUIRE_VOICE_QA', os.environ.get('EDVS_REQUIRE_WHISPER', '0')) == '1'
     if os.environ.get('FAKE_TTS'):
+        if strict: raise RuntimeError('Không cho phép FAKE_TTS ở chế độ kiểm tra giọng bắt buộc.')
         for l in loi:
             n = int(SR * max(.8, len(l['loi'].split()) / 4.4)); t = np.arange(n) / SR
-            ra.append((np.sin(2 * np.pi * 170 * t) * .12 * np.abs(np.sin(t * 13))).astype(np.float32))
+            ra.append((np.sin(2*np.pi*170*t)*.12*np.abs(np.sin(t*13))).astype(np.float32))
         return ra, []
     from vieneu import Vieneu
-    tts = Vieneu(mode='v3turbo', precision='fp32')
-    strict = os.environ.get('EDVS_REQUIRE_WHISPER') == '1'
-    LUOT = int(os.environ.get('SO_LUOT', '3')); tep = []; giong_cua = []; cam = []
-    for i, l in enumerate(loi):
-        chu = sach(l['loi'], rx, mp); g = giong_turbo(tts, l.get('giong')); f = []
-        for k in range(LUOT):
-            p = os.path.join(work, f'g{i:03d}_{k}.wav')
-            try:
-                tts.save(tts.infer(chu, voice=g), p)
-                if co_tieng(p): f.append(p)
-                else: log('  câu không ra tiếng, đọc lại', i, k)
-            except Exception as e: log('  lỗi giọng', i, k, e)
-        if not f:
-            if strict: raise RuntimeError('VieNeu không tạo được audio cho câu ' + str(i + 1))
-            # Không bỏ cả phim nếu caller cũ không yêu cầu chế độ nghiêm ngặt.
-            p = os.path.join(work, f'g{i:03d}_im.wav'); n = int(SR * max(1, len(chu.split()) / 4)); wavfile.write(p, SR, np.zeros(n, np.int16)); cam.append(l['loi']); log('  BỎ QUA câu không đọc được:', l['loi'][:60]); f = [p]
-        giong_cua.append(g); tep.append((chu, f)); log(f'  giọng {i + 1}/{len(loi)} {g}: {chu[:50]}')
-    kt = []; m = None
+    from sea_g2p import Normalizer
+    normalizer = Normalizer(lang='vi')
+    # Explicit CPU/ONNX backend, never remote or paid API.
+    tts = Vieneu(mode='v3turbo', device='cpu', backend='onnx', precision='fp32')
+    ds = [str(x[1] if isinstance(x, (list, tuple)) else x) for x in tts.list_preset_voices()]
+    selected = voice_override or os.environ.get('EDVS_VOICE') or None
+    if selected in ('auto:nam', 'auto:nu'): selected = None
     try:
         from faster_whisper import WhisperModel
         m = WhisperModel(os.environ.get('WHISPER', 'small'), device='cpu', compute_type='int8')
     except Exception as e:
-        if strict: raise RuntimeError('Không khởi động được Whisper local') from e
-        log('Không có Whisper, lấy lượt đầu.', e)
-    for i, (chu, f) in enumerate(tep):
-        tot, best = -1, f[0]; nghe = ''
-        if m:
-            q = 0
-            while q < len(f):
-                p = f[q]; q += 1
-                try:
-                    a = resample_poly(doc_wav(p), 160, 441).astype(np.float32)      # 44,1 kHz -> 16 kHz
-                    s, _ = m.transcribe(np.concatenate([np.zeros(4800, np.float32), a, np.zeros(4800, np.float32)]), language='vi', beam_size=3); n = ' '.join(q.text for q in s).strip()
-                except Exception as e:
-                    if strict: raise RuntimeError('Whisper kiểm tra câu thất bại') from e
-                    log('Whisper lỗi, bỏ qua kiểm tra:', e); m = None; break
-                d = difflib.SequenceMatcher(None, so_chu(tron(chu)), so_chu(tron(n))).ratio()
-                if d > tot: tot, best, nghe = d, p, n
-                if d > .985: break
-                if q == len(f) and tot < .92 and len(f) < LUOT + 3:          # chưa rõ chữ: đọc thêm lượt
-                    p2 = os.path.join(work, f'g{i:03d}_{len(f)}.wav')
-                    try:
-                        tts.save(tts.infer(chu, voice=giong_cua[i]), p2)
-                        if co_tieng(p2): f.append(p2)
-                        else: break
-                    except Exception: break
-        if m: log(f'  nghe lại {i + 1}: {tot:.2f} | {nghe}')
-        kt.append({'cau': loi[i]['loi'], 'giong': giong_cua[i], 'tts_mode': 'v3turbo', 'whisper_model': os.environ.get('WHISPER', 'small'), 'nghe': nghe, 'diem': 0 if loi[i]['loi'] in cam or tot < 0 else round(tot, 2), 'mat_tieng': loi[i]['loi'] in cam, 'chua_kiem': tot < 0 and loi[i]['loi'] not in cam}); ra.append(doc_wav(best))
+        if strict: raise RuntimeError('Whisper không khởi động; không xuất video chưa kiểm tra.') from e
+        log('Không có Whisper, chưa kiểm tra giọng:', e); m = None
+    attempts = max(1, min(5, int(os.environ.get('SO_LUOT', '2'))))
+    threshold = float(os.environ.get('EDVS_VOICE_QA_MIN', '0.90'))
+    for i, l in enumerate(loi):
+        chu = sach(l['loi'], rx, mp)
+        # Keep mixed-case acronyms such as HYPE as lexical English words.
+        chu = re.sub(r'\bHYPE\b', 'hype', chu)
+        g = chon_giong(selected or l.get('giong') or 'Thiện Minh', ds)
+        best = None; best_score = -1.; best_missing = []; best_heard = ''
+        for k in range(attempts):
+            path = os.path.join(work, f'g{i:03d}_{k}.wav')
+            try:
+                tts.save(tts.infer(chu, voice=g), path)
+                if not co_tieng(path): continue
+                sound = doc_wav(path)
+                if m is None:
+                    best = sound; break
+                a = resample_poly(sound, 160, 441).astype(np.float32)
+                seg, _ = m.transcribe(np.concatenate([np.zeros(4800,np.float32),a,np.zeros(4800,np.float32)]), language='vi', beam_size=5, condition_on_previous_text=False)
+                heard = ' '.join(q.text for q in seg).strip()
+                score = difflib.SequenceMatcher(None, qa_chu(chu, normalizer), qa_chu(heard, normalizer)).ratio()
+                missing = qa_so(chu, heard, normalizer)
+                log(f'  thử {i+1}/{len(loi)} {g} ({k+1}): {score:.3f}; số chưa khớp: {missing}')
+                if best is None or (not missing, score) > (not best_missing, best_score):
+                    best, best_score, best_missing, best_heard = sound, score, missing, heard
+                if score >= threshold and not missing: break
+            except Exception as e:
+                log('  lỗi tạo hoặc kiểm tra giọng:', type(e).__name__, str(e)[:200])
+        passed = best is not None and best_score >= threshold and not best_missing
+        row = {'cau': l['loi'], 'text_tts': chu, 'giong': g, 'tts_mode': 'v3turbo', 'whisper_model': os.environ.get('WHISPER', 'small'), 'nghe': best_heard, 'diem': round(max(0,best_score),3), 'so_chua_khop': best_missing, 'mat_tieng': best is None, 'chua_kiem': m is None, 'dat': passed}
+        kt.append(row)
+        if strict and not passed:
+            json.dump(kt, open(os.path.join(work,'kiem_tra_giong.json'),'w',encoding='utf-8'), ensure_ascii=False, indent=2)
+            raise RuntimeError(f'Câu {i+1} chưa đạt kiểm tra Whisper/số liệu; dừng xuất thay vì phát giọng lỗi.')
+        if best is None:
+            best = np.zeros(int(SR*max(1,len(chu.split())/4)), np.float32)
+        ra.append(best)
+        log(f'  giọng {i+1}/{len(loi)} {g}: {chu[:60]}')
     return ra, kt
 
 def co_tieng(p):
@@ -220,7 +229,7 @@ def dung(job, out):
         if job.get('narrator_voice'):
             for line in kb['loi']:
                 if line.get('loai') == 'ke': line['giong'] = job['narrator_voice']
-        log(f"Phim: {kb['ten']} – {len(kb['loi'])} câu"); giong, kt = doc_giong(kb['loi'], work); log(f'Giọng xong sau {time.time() - t0:.0f}s')
+        log(f"Phim: {kb['ten']} – {len(kb['loi'])} câu"); giong, kt = doc_giong(kb['loi'], work, job.get('voice')); log(f'Giọng xong sau {time.time() - t0:.0f}s')
         tl = pg.evaluate("([d,nh])=>{window.tl=KC.build(kb,d,nh);return {T:tl.T,phan:tl.phan||[],noi:tl.noi,am:tl.am,canh:tl.canh.map(c=>({t0:c.t0,t1:c.t1,amb:c.amb})),shots:tl.shots.map(s=>({t0:s.t0,t1:s.t1,co:s.co}))}}", [[round(len(x) / SR, 3) for x in giong], [nhip_cau(x) for x in giong]])
         nhac = job.get('nhac') or kb['nhac']; tieng_f, env = tron_tieng(tl, giong, nhac, float(job.get('nhac_vol', 50)), work)
         pg.evaluate("async e=>{window.ENV=e;window.G=document.getElementById('c').getContext('2d',{alpha:false});await KC.load([tl]);window.KH=(t,n)=>{KC.draw(G,tl,t,x=>ENV[Math.floor(x*60)]||0,n);return document.getElementById('c').toDataURL('image/jpeg',.92)}}", env)
