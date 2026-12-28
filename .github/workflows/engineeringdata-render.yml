@@ -1,0 +1,176 @@
+name: EngineeringData Video Studio
+run-name: "edvs ${{ inputs.job_id }}"
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Job ID from Video Studio (32 lowercase hex characters)"
+        required: true
+        type: string
+      job:
+        description: "Validated JSON from Video Studio; public repository"
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: engineeringdata-video-render
+  cancel-in-progress: false
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate and prepare job
+        id: job
+        env:
+          JOB: ${{ inputs.job }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          python - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          id = os.environ['JOB_ID']
+          j = json.loads(os.environ['JOB'])
+          assert re.fullmatch(r'[0-9a-f]{32}', id), "Invalid job ID"
+          assert j.get('id') == id
+          engine, ratio = j.get('engine'), j.get('aspect_ratio')
+          assert engine in ('whiteboard','stickman','animation2d','anime')
+          assert ratio in ('9:16','16:9','both')
+          script = j.get('script')
+          assert isinstance(script, str) and 20 <= len(script) <= 3000
+          assert j.get('public_content_confirmed') is True, "Public content confirmation required"
+          # Rebuild allowlisted engine configuration rather than accepting arbitrary options.
+          voice = j.get('voice', 'auto:nam')
+          assert voice in ('auto:nam','auto:nu','Thiện Minh','Ngọc Huyền','Hải Đăng','Trúc Ly')
+          khung = {'9:16':'doc','16:9':'ngang','both':'ca_hai'}[ratio]
+          b = dict(id=id, script=script, nhac='tat', nhac_vol=0, kenh='EngineeringData', ghichu='', khung=khung)
+          if engine == 'whiteboard': b.update(voice=voice, phone='', cta=False, mau='it')
+          if engine == 'stickman': b.update(che='doi')
+          if engine == 'animation2d': b.update(voice='vieneu', intro=False, subs=True, music='tắt', hd=True, giong={})
+          if engine == 'anime': b.update(che='ke', giong_ke={'auto:nam':'Thiện Minh','auto:nu':'Ngọc Huyền'}.get(voice, voice))
+          Path('job.json').write_text(json.dumps(b, ensure_ascii=False), encoding='utf-8')
+          Path('request.json').write_text(json.dumps({'engine':engine,'aspect_ratio':ratio}), encoding='utf-8')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('engine='+engine+'\n')
+          PY
+      - name: Checkout 2D engine
+        if: steps.job.outputs.engine == 'animation2d'
+        uses: actions/checkout@v4
+        with:
+          repository: kenhgt247/Phim-hay
+          ref: main
+          path: ph
+          persist-credentials: false
+          sparse-checkout: |
+            phim3
+            phan_mem/am_thanh.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+            ~/.cache/vieneu
+            ~/.cache/ms-playwright
+          key: edvs-${{ runner.os }}-${{ steps.job.outputs.engine }}-${{ hashFiles('requirements.txt','ke_chuyen/requirements.txt','ph/phim3/requirements.txt') }}-v1
+      - name: Install open-source runtime
+        env:
+          ENGINE: ${{ steps.job.outputs.engine }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-noto-cjk mesa-vulkan-drivers
+          python -m venv ~/edvs-venv
+          P=~/edvs-venv/bin/pip
+          case "$ENGINE" in
+            whiteboard) "$P" install -r requirements.txt ;;
+            stickman|anime) "$P" install -r ke_chuyen/requirements.txt ;;
+            animation2d) "$P" install -r ph/phim3/requirements.txt ;;
+          esac
+          "$P" install vieneu==3.8.7 tokenizers==0.22.2 huggingface-hub==1.33.0 --extra-index-url https://download.pytorch.org/whl/cpu
+          if [ "$ENGINE" = stickman ] || [ "$ENGINE" = anime ]; then
+            ~/edvs-venv/bin/playwright install --with-deps chromium
+          fi
+      - name: Render original engine with Vietnamese voice
+        env:
+          ENGINE: ${{ steps.job.outputs.engine }}
+          SO_LUOT: "1"
+          PHIM3_HOME: ${{ github.workspace }}/ph_data
+        run: |
+          mkdir -p out
+          PY=~/edvs-venv/bin/python
+          case "$ENGINE" in
+            whiteboard) "$PY" engine/lam_video.py job.json out ;;
+            stickman) "$PY" ke_chuyen/dung_phim.py job.json out ;;
+            anime) "$PY" anime/lam_phim.py job.json out ;;
+            animation2d)
+              mkdir -p "$PHIM3_HOME/nhan_vat"
+              if [ -d phim_hay/nhan_vat ]; then cp -r phim_hay/nhan_vat/. "$PHIM3_HOME/nhan_vat/"; fi
+              cd ph/phim3
+              "$PY" -u chay_web.py ../../job.json ../../out
+              ;;
+          esac
+      - name: Normalize output to requested MP4 dimensions
+        run: |
+          mkdir -p deliver
+          python - <<'PY'
+          import json, subprocess, pathlib, shutil
+          req=json.loads(pathlib.Path('request.json').read_text())
+          info=json.loads(pathlib.Path('out/info.json').read_text())
+          if not info.get('ok'): raise SystemExit('Engine reported a rendering failure')
+          out=pathlib.Path('out')
+          candidates=[p for p in out.glob('*.mp4') if p.is_file() and not p.is_symlink()]
+          if not candidates: raise SystemExit('No MP4 output')
+          def probe(p):
+              r=subprocess.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=width,height','-of','json',str(p)])
+              s=json.loads(r)['streams'][0]; return (int(s['width']),int(s['height']))
+          choices={p:probe(p) for p in candidates}
+          wanted=['9:16','16:9'] if req['aspect_ratio']=='both' else [req['aspect_ratio']]
+          files=[]
+          for ratio in wanted:
+              w,h=(1080,1920) if ratio=='9:16' else (1920,1080)
+              p=min(candidates,key=lambda x:abs(choices[x][0]/choices[x][1]-w/h))
+              sw,sh=choices[p]; name='video-9x16.mp4' if ratio=='9:16' else 'video-16x9.mp4'
+              dest=pathlib.Path('deliver')/name
+              vf=f'scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1'
+              subprocess.run(['ffmpeg','-nostdin','-v','error','-y','-i',str(p),'-map','0:v:0','-map','0:a:0?','-vf',vf,'-c:v','libx264','-crf','22','-preset','fast','-pix_fmt','yuv420p','-c:a','aac','-b:a','160k','-movflags','+faststart',str(dest)],check=True)
+              files.append({'filename':name,'aspect_ratio':ratio,'native_layout':abs(sw/sh-w/h)<0.03,'bytes':dest.stat().st_size})
+          # Do not publish the engine info.json; it may contain the full script.
+          pathlib.Path('deliver/info.json').write_text(json.dumps({'ok':True,'engine':req['engine'],'files':files},ensure_ascii=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edvs-${{ inputs.job_id }}
+          path: deliver/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+  publish:
+    needs: render
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: edvs-${{ inputs.job_id }}
+          path: deliver
+      - name: Publish explicitly authorized public MP4 output
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          [[ "$JOB_ID" =~ ^[0-9a-f]{32}$ ]]
+          tag="edvs-$JOB_ID"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite."
+            exit 1
+          fi
+          gh release create "$tag" deliver/*.mp4 deliver/info.json --title "EngineeringData Video $JOB_ID" --notes "Public video output; remove this release when no longer needed." --prerelease
