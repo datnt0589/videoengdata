@@ -18,6 +18,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   render:
+    if: ${{ github.event.repository.private == false }}
     runs-on: ubuntu-latest
     timeout-minutes: 100
     steps:
