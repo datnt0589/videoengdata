@@ -43,12 +43,12 @@ def resolve_voice(tts, wanted):
 
 
 def pick_auto(tts, gender):
-    """Chọn giọng có sẵn theo giới tính ('nam'/'nu'), ưu tiên giọng Bắc và giọng gắn sao."""
+    """Chọn giọng có sẵn theo giới tính ('nam'/'nu'), không ưu tiên vùng miền; giữ preset được yêu cầu."""
     try:
         items = list(tts.list_preset_voices())
     except Exception:
         return None
-    prefer = {'nam': ['Hải Đăng', 'Quốc Tuấn', 'Thiện Minh'], 'nu': ['Ngọc Huyền', 'Trúc Ly', 'Đoan Trang']}.get(gender, [])
+    prefer = {'nam': ['Adam'], 'nu': ['Thùy Dung']}.get(gender, [])
     labels = [str(it[0] if isinstance(it, (list, tuple)) else it) for it in items]
     for want in prefer:
         for label in labels:
@@ -64,7 +64,7 @@ def pick_auto(tts, gender):
         is_nam = first == 'nam'
         if (gender == 'nu' and not is_nu) or (gender == 'nam' and not is_nam):
             continue
-        sc = (2 if 'bắc' in words else 0) + (1 if '⭐' in label else 0) - (5 if 'bựa' in label.lower() else 0)
+        sc = (1 if '⭐' in label else 0) - (5 if 'bựa' in label.lower() else 0)
         if sc > score:
             best, score = label, sc
     return best
@@ -79,10 +79,7 @@ def main():
         sys.stderr.write('ERR_IMPORT %r\n' % e)
         sys.exit(3)
     say('STAGE load')
-    try:
-        tts = Vieneu(precision='fp32')   # CPU đời cũ: int8 có thể làm méo giọng
-    except TypeError:
-        tts = Vieneu()
+    tts = Vieneu(mode='v3turbo', precision='fp32')
     if job.get('list'):
         for item in tts.list_preset_voices():
             label = item[0] if isinstance(item, (list, tuple)) else item
